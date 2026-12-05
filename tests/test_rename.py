@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,6 +38,11 @@ class RenameTests(unittest.TestCase):
     def plan(self, old, new, **kwargs):
         return rename.plan_rename(self.root, self.store, Settings(), old, new, **kwargs)
 
+    def apply(self, plan):
+        return rename.apply_rename(
+            self.root, self.store, plan, Settings(), write_guard=lambda _path: None
+        )
+
     def test_dry_run_diff(self):
         before = (self.root / "helpers.py").read_bytes()
 
@@ -54,7 +60,7 @@ class RenameTests(unittest.TestCase):
 
     def test_apply_then_reparse(self):
         plan = self.plan("describe", "summarize")
-        written = rename.apply_rename(self.root, self.store, plan, Settings())
+        written = self.apply(plan)
 
         self.assertEqual(written, 1)
         for path in self.root.glob("*.py"):
@@ -64,6 +70,24 @@ class RenameTests(unittest.TestCase):
         self.assertFalse(self.store.has_symbol("describe"))
         refs, _meta = query.find_references(self.store, "describe")
         self.assertEqual(refs, [])
+
+    def test_apply_checks_every_target_before_writing(self):
+        plan = self.plan("run", "execute")
+        before = {path: (self.root / path).read_bytes() for path in plan.files}
+        seen = []
+
+        def guard(path):
+            seen.append(path)
+            return "Write denied: protected" if path.endswith("usecore.py") else None
+
+        with self.assertRaisesRegex(errors.CartoError, "rename refused: Write denied"):
+            rename.apply_rename(
+                self.root, self.store, plan, Settings(), write_guard=guard
+            )
+
+        self.assertEqual(seen, [str(self.root / path) for path in plan.files])
+        for path, data in before.items():
+            self.assertEqual((self.root / path).read_bytes(), data)
 
     def test_refuses_existing_symbol(self):
         with self.assertRaisesRegex(errors.CartoError, "already exists"):
@@ -109,7 +133,7 @@ class RenameTests(unittest.TestCase):
         (self.root / "helpers.py").write_text("# edited externally\n" + original, encoding="utf-8")
 
         with self.assertRaisesRegex(errors.CartoError, "changed since the rename was planned"):
-            rename.apply_rename(self.root, self.store, plan, Settings())
+            self.apply(plan)
 
         text = (self.root / "helpers.py").read_text(encoding="utf-8")
         self.assertIn("# edited externally", text)
@@ -137,7 +161,7 @@ class RenameTests(unittest.TestCase):
         self.assertEqual(plan.files, ["core.py", "usecore.py"])
         self.assertEqual(plan.replacements, 2)
 
-        rename.apply_rename(self.root, self.store, plan, Settings())
+        self.apply(plan)
 
         for path in self.root.glob("*.py"):
             if path.name != "broken.py":
@@ -154,7 +178,7 @@ class RenameTests(unittest.TestCase):
         indexer.sync(self.root, Settings(), db_path=self.db)
 
         plan = self.plan("run", "execute")
-        rename.apply_rename(self.root, self.store, plan, Settings())
+        self.apply(plan)
 
         text = target.read_text(encoding="utf-8")
         self.assertIn(").execute(1)", text)
@@ -168,7 +192,7 @@ class RenameTests(unittest.TestCase):
         indexer.sync(self.root, Settings(), db_path=self.db)
 
         plan = self.plan("target", "renamed")
-        rename.apply_rename(self.root, self.store, plan, Settings())
+        self.apply(plan)
 
         text = target.read_text(encoding="utf-8")
         self.assertIn('return "\u00e9" + renamed()', text)
@@ -185,6 +209,9 @@ class RenameToolTests(unittest.TestCase):
         patcher = mock.patch.object(indexer, "db_path_for", return_value=db)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self._previous_settings = tools._SETTINGS
+        tools._SETTINGS = Settings(roots=(self.root,))
+        self.addCleanup(setattr, tools, "_SETTINGS", self._previous_settings)
 
     def call(self, **args):
         return json.loads(tools.symbol_rename({"path": self.root, **args}))
@@ -203,11 +230,56 @@ class RenameToolTests(unittest.TestCase):
         self.assertEqual((self.root / "helpers.py").read_bytes(), before)
 
     def test_apply_writes(self):
-        payload = self.call(old="describe", new="summarize", dry_run=False)
+        with mock.patch.object(tools, "_host_write_guard", return_value=None):
+            payload = self.call(old="describe", new="summarize", dry_run=False)
 
         self.assertTrue(payload["applied"])
         self.assertFalse(payload["dry_run"])
         self.assertIn("def summarize", (self.root / "helpers.py").read_text(encoding="utf-8"))
+
+    def test_apply_refused_by_host_guard(self):
+        before = (self.root / "helpers.py").read_bytes()
+
+        with mock.patch.object(
+            tools, "_host_write_guard", return_value="Write denied: protected file"
+        ):
+            payload = self.call(old="describe", new="summarize", dry_run=False)
+
+        self.assertIn("rename refused: Write denied", payload["error"])
+        self.assertEqual((self.root / "helpers.py").read_bytes(), before)
+
+    def test_apply_outside_allowed_roots_is_refused(self):
+        before = (self.root / "helpers.py").read_bytes()
+        tools._SETTINGS = Settings(roots=())
+
+        with mock.patch.object(tools, "_host_write_guard", return_value=None) as guard:
+            payload = self.call(old="describe", new="summarize", dry_run=False)
+
+        self.assertIn("outside the configured roots", payload["error"])
+        self.assertEqual((self.root / "helpers.py").read_bytes(), before)
+        guard.assert_not_called()
+
+        dry = self.call(old="describe", new="summarize")
+        self.assertTrue(dry["dry_run"])
+        self.assertIn("+def summarize(engine):", dry["diff"])
+
+    def test_apply_allowed_inside_session_dir(self):
+        tools._SETTINGS = Settings(roots=())
+
+        with (
+            mock.patch.object(tools.Path, "cwd", return_value=self.root.parent),
+            mock.patch.object(tools, "_host_write_guard", return_value=None),
+        ):
+            payload = self.call(old="describe", new="summarize", dry_run=False)
+
+        self.assertTrue(payload["applied"])
+        self.assertIn("def summarize", (self.root / "helpers.py").read_text(encoding="utf-8"))
+
+    def test_host_guard_fails_closed_without_module(self):
+        with mock.patch.dict(sys.modules, {"agent": None, "agent.file_safety": None}):
+            denial = tools._host_write_guard("C:/tmp/protected")
+
+        self.assertIn("unavailable", denial)
 
     def test_refusal_is_error_envelope(self):
         payload = self.call(old="describe", new="class")

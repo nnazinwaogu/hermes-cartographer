@@ -19,6 +19,7 @@ import stat
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from .errors import CartoError
 from .indexer import index_file
@@ -278,12 +279,19 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def apply_rename(root: Path, store: Store, plan: RenamePlan, settings: Settings) -> int:
+def apply_rename(
+    root: Path,
+    store: Store,
+    plan: RenamePlan,
+    settings: Settings,
+    *,
+    write_guard: Callable[[str], str | None],
+) -> int:
     """Write the planned files atomically and re-index only those files.
 
-    Every file is re-read and checked against its plan-time digest before any
-    write, so a plan applied after an external edit aborts with nothing
-    changed instead of splicing stale byte offsets into new text.
+    Every file is checked against the host write guard and re-read against its
+    plan-time digest before any write, so a denied or externally edited file
+    aborts the whole apply with nothing changed.
     """
     root = Path(root)
     root_resolved = root.resolve()
@@ -293,6 +301,9 @@ def apply_rename(root: Path, store: Store, plan: RenamePlan, settings: Settings)
         full_path = root / path
         if not full_path.resolve().is_relative_to(root_resolved):
             raise CartoError(f"{path} resolves outside {root}; rename refused")
+        denied = write_guard(str(full_path))
+        if denied:
+            raise CartoError(f"rename refused: {denied}")
         try:
             raw = full_path.read_bytes()
         except OSError as exc:

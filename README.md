@@ -134,9 +134,10 @@ diff-first apply step.
   match-pattern names and keyword arguments (`f(old=1)`) produce warnings
   rather than edits. Methods always rewrite `obj.old(...)` call sites; other
   attributes need `include_attributes=true`.
-- **Rename authority.** `symbol_rename` edits files under the `path` you pass
-  — the same filesystem authority as the agent's edit tools — and writes
-  nothing unless `dry_run` is explicitly `false`.
+- **Rename authority.** Apply is limited to a configured `roots` entry or the
+  session directory, and every target must pass the host's write-safety check.
+  `symbol_rename` writes nothing unless `dry_run` is explicitly `false`; dry
+  runs may use any path.
 - **Index caps.** Excluded directories, a 512 KB per-file cap and a 20,000
   file cap apply. A file that does not parse contributes no symbols and does
   not abort the sync.

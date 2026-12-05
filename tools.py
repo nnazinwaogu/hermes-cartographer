@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 
 from .carto.errors import CartoError
 from .carto.indexer import open_store
 from .carto.maps import clamp_budget, render_map
-from .carto.paths import pick_root
+from .carto.paths import apply_root_error, pick_root
 from .carto.query import find_definitions, find_references
 from .carto.rename import apply_rename, plan_rename
 from .carto.settings import Settings
@@ -72,6 +73,23 @@ def _limit(value, default: int, high: int = 500) -> int:
 def _flag(value) -> bool:
     """Accept only explicit truthy booleans; a string such as ``"false"`` is false."""
     return value is True or value == 1 or (isinstance(value, str) and value.strip().lower() == "true")
+
+
+def _host_write_guard(path: str) -> str | None:
+    """Return Hermes's write-denial message for *path*, refusing when unavailable.
+
+    The import is deliberately lazy: the standalone ``carto`` library and its
+    tests must not depend on Hermes. A missing or failing host guard fails
+    closed, because an apply without the guard could rewrite a protected file.
+    """
+    try:
+        from agent.file_safety import get_write_denied_error
+    except Exception:  # noqa: BLE001 - a missing host module must refuse writes
+        return "host write-safety check unavailable"
+    try:
+        return get_write_denied_error(path)
+    except Exception as exc:  # noqa: BLE001 - a failed check must not allow the write
+        return f"host write-safety check failed ({exc})"
 
 
 def symbol_find(args: dict, **kwargs) -> str:
@@ -140,7 +158,15 @@ def symbol_rename(args: dict, **kwargs) -> str:
         new = str(args.get("new") or "").strip()
         if not old or not new:
             return _error("old and new are required", "pass old=<current name> new=<new name>")
+        applied = args.get("dry_run") is False
         root, settings = _root_and_settings(args, **kwargs)
+        if applied:
+            denial = apply_root_error(root, settings, session_dir=Path.cwd())
+            if denial:
+                return _error(
+                    denial,
+                    "configure roots or run from the directory; dry runs may use any path",
+                )
         store = open_store(root, settings)
         try:
             plan = plan_rename(
@@ -151,9 +177,8 @@ def symbol_rename(args: dict, **kwargs) -> str:
                 new,
                 include_attributes=_flag(args.get("include_attributes")),
             )
-            applied = args.get("dry_run") is False
             if applied:
-                apply_rename(root, store, plan, settings)
+                apply_rename(root, store, plan, settings, write_guard=_host_write_guard)
         finally:
             store.close()
         return json.dumps(
@@ -170,7 +195,11 @@ def symbol_rename(args: dict, **kwargs) -> str:
             }
         )
     except CartoError as exc:
-        return _error(str(exc), "rename supports Python only; dry_run defaults to true")
+        return _error(
+            str(exc),
+            "rename supports Python only; dry_run defaults to true; apply is limited "
+            "to configured roots and the session directory",
+        )
     except Exception as exc:  # noqa: BLE001 - a handler must never raise
         logger.exception("symbol_rename failed")
         return _error(f"symbol_rename failed: {exc}", "check the arguments and try again")

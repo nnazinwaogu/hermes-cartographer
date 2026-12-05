@@ -87,6 +87,40 @@ def pick_root(settings: Settings, explicit: Union[str, Path, None] = None) -> Pa
     return resolve_root(Path.cwd())
 
 
+def apply_root_error(
+    root: Path,
+    settings: Settings,
+    session_dir: Union[str, Path, None] = None,
+) -> str | None:
+    """Refuse an apply root outside the configured roots and the session directory.
+
+    Only ``symbol_rename`` with ``dry_run=false`` is constrained; read-only tools
+    and dry runs keep the free ``path``. Both sides are resolved, so a symlink
+    cannot smuggle an apply root out of an allowed base.
+    """
+    try:
+        target = Path(root).resolve()
+    except (OSError, RuntimeError) as exc:
+        return f"rename refused: cannot resolve {root} ({exc})"
+
+    bases: list[Path] = []
+    for candidate in settings.roots:
+        try:
+            bases.append(resolve_root(candidate))
+        except CartoError:
+            continue
+    try:
+        bases.append(Path(session_dir).resolve() if session_dir else Path.cwd().resolve())
+    except (OSError, RuntimeError):
+        pass
+
+    if any(target == base or target.is_relative_to(base) for base in bases):
+        return None
+    return (
+        f"rename refused: {target} is outside the configured roots and the session directory"
+    )
+
+
 def iter_source_files(
     root: Path, settings: Settings, state: WalkState | None = None
 ) -> Iterator[Path]:
