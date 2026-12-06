@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import schemas, tools
 from .carto.errors import CartoError
-from .carto.paths import detect_root, pick_root, resolve_root
+from .carto.paths import pick_root, project_root, resolve_root
 from .carto.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -24,16 +24,15 @@ def _build_settings(ctx) -> Settings:
     return Settings.from_config(get)
 
 
-def _pick_root(settings: Settings) -> Path | None:
-    for candidate in settings.roots:
-        try:
-            return resolve_root(candidate)
-        except CartoError:
-            continue
-    try:
-        return detect_root(Path.cwd())
-    except Exception:  # noqa: BLE001 - a hook must never raise
-        return None
+def _format_age(seconds: float) -> str:
+    """Short age for the injected map header."""
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h ago"
+    return f"{int(seconds // 86400)}d ago"
 
 
 def _inject_map(
@@ -45,20 +44,34 @@ def _inject_map(
     platform=None,
     **kwargs,
 ):
-    """pre_llm_call: inject a compact repo map. Must never raise."""
+    """pre_llm_call: inject a cached repo map. Must never raise.
+
+    The hook never indexes: it opens an existing store, applies the project-root
+    gate and the TTL, and returns ``None`` for a missing or stale map.
+    """
     try:
         settings = _SETTINGS or Settings()
-        if settings.inject == "off" or (settings.inject == "first" and not is_first_turn):
+        if settings.inject == "off":
             return None
-        root = _pick_root(settings)
+        if settings.inject == "first" and not is_first_turn:
+            return None
+        root = project_root(settings, Path.cwd())
         if root is None:
             return None
 
-        from .carto.indexer import open_store
-        from .carto.maps import clamp_budget, render_map
+        from .carto.indexer import index_age_seconds, open_cached_store
+        from .carto.maps import render_map
 
-        store = open_store(root, settings, time_budget_ms=settings.hook_index_ms)
+        store = open_cached_store(root)
+        if store is None:
+            return None
         try:
+            counts = store.counts()
+            if counts["symbols"] == 0:
+                return None
+            age = index_age_seconds(store)
+            if settings.map_ttl_s and (age is None or age > settings.map_ttl_s):
+                return None
             # Reserve room for the header so the whole payload stays inside the
             # configured budget and never trips the output-spill path.
             text, info = render_map(store, root, max(200, settings.map_budget - 300))
@@ -66,16 +79,12 @@ def _inject_map(
             store.close()
 
         if info["symbols"] == 0:
-            return {
-                "context": (
-                    f"[cartographer] No index for {root} yet. Run "
-                    f"`hermes carto index {root}` or call code_map to build one."
-                )
-            }
+            return None
 
+        fresh = f", indexed {_format_age(age)}" if age is not None else ""
         header = (
             f"[cartographer] Repo map for {root} "
-            f"({info['files']} files, {info['symbols']} symbols). "
+            f"({counts['files']} files, {counts['symbols']} symbols{fresh}). "
             "Use symbol_find/symbol_refs before reading files; code_map to narrow.\n\n"
         )
         context = header + text

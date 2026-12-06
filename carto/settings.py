@@ -61,9 +61,9 @@ class Settings:
     inject: str = "first"
     map_budget: int = 4000
     default_map_budget: int = 6000
+    map_ttl_s: int = 900
     max_file_kb: int = 512
     max_files: int = 20000
-    hook_index_ms: int = 500
     excludes: tuple[str, ...] = ()
 
     @classmethod
@@ -97,8 +97,8 @@ class Settings:
             ),
             max_file_kb=_positive_int(get("max_file_kb", defaults.max_file_kb), defaults.max_file_kb),
             max_files=_positive_int(get("max_files", defaults.max_files), defaults.max_files),
-            hook_index_ms=_clamped_int(
-                get("hook_index_ms", defaults.hook_index_ms), defaults.hook_index_ms, 100, 5000
+            map_ttl_s=_clamped_int(
+                get("map_ttl_s", defaults.map_ttl_s), defaults.map_ttl_s, 0, 86400
             ),
             excludes=_string_tuple(get("excludes", [])),
         )

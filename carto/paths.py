@@ -87,6 +87,48 @@ def pick_root(settings: Settings, explicit: Union[str, Path, None] = None) -> Pa
     return resolve_root(Path.cwd())
 
 
+def project_root(
+    settings: Settings,
+    cwd: Union[str, Path, None] = None,
+) -> Path | None:
+    """Return the root the pre-LLM hook may read a map for.
+
+    Configured roots are an allowlist: use the nearest root containing *cwd*,
+    and return ``None`` when cwd is outside all of them. With no configured
+    roots, require a project marker; a plain cwd is not enough.
+    """
+    try:
+        here = (
+            Path(cwd).expanduser().resolve()
+            if cwd is not None
+            else Path.cwd().resolve()
+        )
+    except (OSError, RuntimeError, TypeError):
+        return None
+
+    if settings.roots:
+        matches: list[Path] = []
+        for candidate in settings.roots:
+            try:
+                root = resolve_root(candidate)
+            except CartoError:
+                continue
+            if here == root or here.is_relative_to(root):
+                matches.append(root)
+        if not matches:
+            return None
+        return max(matches, key=lambda path: len(path.parts))
+
+    current = here
+    for _ in range(12):
+        if any((current / marker).exists() for marker in _ROOT_MARKERS):
+            return current
+        if current.parent == current:
+            break
+        current = current.parent
+    return None
+
+
 def apply_root_error(
     root: Path,
     settings: Settings,

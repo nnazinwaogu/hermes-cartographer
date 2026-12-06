@@ -12,6 +12,45 @@ paths = load_submodule("carto.paths")
 Settings = load_submodule("carto.settings").Settings
 
 
+class ProjectRootTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+
+    def test_plain_cwd_without_roots_is_rejected(self):
+        plain = self.base / "plain"
+        plain.mkdir()
+        self.assertIsNone(paths.project_root(Settings(), cwd=plain))
+
+    def test_marker_root_is_used_without_roots(self):
+        project = self.base / "project"
+        nested = project / "src" / "pkg"
+        nested.mkdir(parents=True)
+        (project / ".git").mkdir()
+        self.assertEqual(paths.project_root(Settings(), cwd=nested), project.resolve())
+
+    def test_configured_root_must_contain_cwd(self):
+        root = self.base / "root"
+        cwd = root / "src"
+        cwd.mkdir(parents=True)
+        self.assertEqual(
+            paths.project_root(Settings(roots=(root,)), cwd=cwd), root.resolve()
+        )
+        self.assertIsNone(
+            paths.project_root(Settings(roots=(root,)), cwd=self.base / "elsewhere")
+        )
+
+    def test_nearest_configured_root_wins(self):
+        parent = self.base / "parent"
+        nested = parent / "nested"
+        cwd = nested / "src"
+        cwd.mkdir(parents=True)
+        self.assertEqual(
+            paths.project_root(Settings(roots=(parent, nested)), cwd=cwd), nested.resolve()
+        )
+
+
 class ApplyRootTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

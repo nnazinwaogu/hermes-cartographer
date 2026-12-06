@@ -36,9 +36,11 @@ class SettingsTests(unittest.TestCase):
     def test_negative_budget_falls_back_to_default(self):
         self.assertEqual(Settings.from_config(config(map_budget=-5)).map_budget, 4000)
 
-    def test_hook_index_budget_clamps(self):
-        self.assertEqual(Settings.from_config(config(hook_index_ms=10)).hook_index_ms, 100)
-        self.assertEqual(Settings.from_config(config(hook_index_ms=90000)).hook_index_ms, 5000)
+    def test_map_ttl_clamps(self):
+        self.assertEqual(Settings.from_config(config()).map_ttl_s, 900)
+        self.assertEqual(Settings.from_config(config(map_ttl_s=0)).map_ttl_s, 0)
+        self.assertEqual(Settings.from_config(config(map_ttl_s=90000)).map_ttl_s, 86400)
+        self.assertEqual(Settings.from_config(config(map_ttl_s=-5)).map_ttl_s, 900)
 
     def test_roots_and_excludes_are_coerced(self):
         settings = Settings.from_config(

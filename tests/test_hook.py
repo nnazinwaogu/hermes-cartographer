@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -57,14 +58,28 @@ class HookTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.db = db
 
-    def hook(self, settings, is_first_turn=True):
-        with mock.patch.object(plugin, "_SETTINGS", settings):
+    def hook(self, settings, is_first_turn=True, cwd=ROOT):
+        with (
+            mock.patch.object(plugin, "_SETTINGS", settings),
+            mock.patch.object(plugin.Path, "cwd", return_value=cwd),
+        ):
             return plugin._inject_map(None, "hi", [], is_first_turn)
 
     def settings(self, **kwargs):
         return Settings(roots=(ROOT,), **kwargs)
 
+    def seed(self):
+        indexer.sync(ROOT, Settings(), db_path=self.db)
+
+    def set_indexed_at(self, value):
+        store = indexer.Store(self.db, ROOT)
+        try:
+            store.meta_set("last_index_at", value)
+        finally:
+            store.close()
+
     def test_inject_modes_and_budget(self):
+        self.seed()
         self.assertIsNotNone(self.hook(self.settings(inject="first"), is_first_turn=True))
         self.assertIsNone(self.hook(self.settings(inject="first"), is_first_turn=False))
         self.assertIsNotNone(self.hook(self.settings(inject="always"), is_first_turn=False))
@@ -73,43 +88,91 @@ class HookTests(unittest.TestCase):
         self.assertLessEqual(len(context["context"]), 600)
 
     def test_inject_first_only_on_first_turn(self):
+        self.seed()
         context = self.hook(self.settings(inject="first"), is_first_turn=True)
         self.assertIn("[cartographer]", context["context"])
         self.assertIn("class Engine", context["context"])
+        self.assertIn("indexed", context["context"])
         self.assertIsNone(self.hook(self.settings(inject="first"), is_first_turn=False))
 
     def test_inject_always_every_turn(self):
+        self.seed()
         for first in (True, False):
-            context = self.hook(self.settings(inject="always"), is_first_turn=first)
-            self.assertIsNotNone(context)
+            self.assertIsNotNone(self.hook(self.settings(inject="always"), is_first_turn=first))
 
     def test_inject_off_never(self):
         self.assertIsNone(self.hook(self.settings(inject="off"), is_first_turn=True))
 
     def test_payload_stays_inside_budget(self):
+        self.seed()
         context = self.hook(self.settings(map_budget=600))
         self.assertLessEqual(len(context["context"]), 600)
 
     def test_payload_stays_inside_tiny_budget(self):
+        self.seed()
         context = self.hook(self.settings(map_budget=200))
         self.assertLessEqual(len(context["context"]), 200)
 
-    def test_fresh_root_budget_gives_hint(self):
-        with mock.patch.object(indexer, "sync", return_value=None):
-            context = self.hook(self.settings())
-        self.assertIn("No index for", context["context"])
-        self.assertIn("hermes carto index", context["context"])
+    def test_missing_index_returns_none_and_creates_nothing(self):
+        self.assertIsNone(self.hook(self.settings()))
+        self.assertFalse(self.db.exists())
 
-    def test_hook_passes_the_configured_budget_to_open_store(self):
-        with mock.patch.object(indexer, "open_store", wraps=indexer.open_store) as opened:
-            self.hook(self.settings(hook_index_ms=250))
-        self.assertEqual(opened.call_args.kwargs["time_budget_ms"], 250)
+    def test_hook_reads_without_syncing(self):
+        self.seed()
+        with mock.patch.object(indexer, "sync", side_effect=AssertionError("must not sync")):
+            context = self.hook(self.settings())
+        self.assertIn("class Engine", context["context"])
+
+    def test_ttl_expired_returns_none(self):
+        self.seed()
+        old = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+        self.set_indexed_at(old)
+        self.assertIsNone(self.hook(self.settings(map_ttl_s=900)))
+
+    def test_ttl_missing_timestamp_returns_none(self):
+        self.seed()
+        self.set_indexed_at("")
+        self.assertIsNone(self.hook(self.settings(map_ttl_s=900)))
+
+    def test_ttl_invalid_timestamp_returns_none(self):
+        self.seed()
+        self.set_indexed_at("not-a-date")
+        self.assertIsNone(self.hook(self.settings(map_ttl_s=900)))
+
+    def test_ttl_zero_disables_the_check(self):
+        self.seed()
+        old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        self.set_indexed_at(old)
+        context = self.hook(self.settings(map_ttl_s=0))
+        self.assertIn("2d ago", context["context"])
+
+    def test_configured_root_must_contain_cwd(self):
+        self.seed()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(self.hook(self.settings(), cwd=Path(tmp)))
+
+    def test_project_marker_allows_an_unconfigured_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            (project / ".git").mkdir()
+            (project / "core.py").write_text("class Engine:\n    pass\n", encoding="utf-8")
+            indexer.sync(project, Settings(), db_path=self.db)
+            context = self.hook(Settings(), cwd=project)
+        self.assertIn("class Engine", context["context"])
+
+    def test_no_marker_and_no_roots_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(self.hook(Settings(), cwd=Path(tmp)))
+        self.assertFalse(self.db.exists())
 
     def test_never_raises(self):
-        with mock.patch.object(indexer, "open_store", side_effect=RuntimeError("db gone")):
+        with mock.patch.object(
+            indexer, "open_cached_store", side_effect=RuntimeError("db gone")
+        ):
             self.assertIsNone(self.hook(self.settings()))
 
     def test_steady_state_is_fast(self):
+        self.seed()
         self.hook(self.settings())
         started = time.monotonic()
         context = self.hook(self.settings())

@@ -2,9 +2,9 @@
 
 Code intelligence for [Hermes Agent](https://github.com/NousResearch/hermes-agent):
 a token-budgeted repo map, symbol definitions and references,
-first-turn context injection, and AST-safe cross-file rename for Python —
-backed by an incremental SQLite index. No embeddings, no network, no model
-calls, no shell, no third-party dependencies.
+first-turn map injection from an existing index, and AST-safe cross-file
+rename for Python — backed by an incremental SQLite index. No embeddings, no
+network, no model calls, no shell, no third-party dependencies.
 
 Requires Hermes Agent 0.23.0 or newer. Standard library only (Python 3.10+).
 
@@ -36,9 +36,9 @@ hermes plugins enable hermes-cartographer
 ```
 
 Start a session inside a repository. With `inject: first` (the default) the
-first turn carries whatever the 500 ms indexing budget could map — a partial
-map on a cold tree, a one-line hint when nothing was indexed yet.
-Later tool calls refresh it incrementally.
+first turn carries the map if a recent index already exists; otherwise call
+`code_map` or run `hermes carto index <path>` once. The hook never builds or
+syncs an index. Tool calls build and refresh it incrementally.
 
 ## Tools
 
@@ -72,9 +72,10 @@ explicit step apart in `symbol_rename`.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `roots` | list | `[]` | Absolute roots to index. Empty means the session's working directory. |
+| `roots` | list | `[]` | Absolute roots to index. Empty means the session's working directory; the hook also requires a project marker. |
 | `inject` | str | `first` | `first`, `always` or `off` for the `pre_llm_call` repo map. |
 | `map_budget` | int | `4000` | Maximum characters injected per turn. |
+| `map_ttl_s` | int | `900` | Maximum age of an index the hook will inject; `0` disables the check. |
 | `default_map_budget` | int | `6000` | `code_map` budget when the caller passes none. |
 | `max_file_kb` | int | `512` | Files larger than this are skipped. |
 | `max_files` | int | `20000` | Stop indexing after this many files. |
@@ -148,10 +149,10 @@ diff-first apply step.
   `plugin-data/hermes-cartographer/`; its size tracks the reference count
   (23 MB for 378 files, hundreds of MB for a very large tree). Delete the
   file to reclaim the space; the next call rebuilds it.
-- **The hook maps the session's working directory** when `roots` is empty.
-  Start Hermes inside the repo you mean to map, or set `roots`. Starting it
-  in a large non-repository directory makes the first tool call index that
-  whole directory.
+- **The hook never indexes.** It reads an existing index only, needs a
+  project marker or a configured root containing the session directory, and
+  skips an index older than `map_ttl_s`. `code_map` or `hermes carto index`
+  builds or refreshes the index; the first tool call can be the expensive one.
 
 ## Privacy and disclosure
 

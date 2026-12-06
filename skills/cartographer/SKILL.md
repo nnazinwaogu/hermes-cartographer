@@ -33,5 +33,7 @@ to answer "where is X", "who calls X", or "rename X".
 ## Truthfulness
 
 The index is incremental and may be stale; the CLI (`hermes carto index`)
-rebuilds it. Python is AST-precise. Other languages are definitions-only: no
-type inference, no call graph, and rename is refused for them.
+rebuilds it. The pre-LLM hook only injects an existing map and never builds
+one, so call `code_map` when no map appears or the index is stale. Python is
+AST-precise. Other languages are definitions-only: no type inference, no call
+graph, and rename is refused for them.

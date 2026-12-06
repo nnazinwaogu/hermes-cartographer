@@ -234,6 +234,35 @@ def open_store(
     return store
 
 
+def open_cached_store(root: Path) -> Store | None:
+    """Open an existing index without syncing or creating a database.
+
+    Returns ``None`` when no index exists, so a reader can stay lazy instead of
+    turning a read into a build.
+    """
+    root = resolve_root(root)
+    db = db_path_for(root)
+    if not db.exists():
+        return None
+    store = Store(db, root)
+    store.sync_schema()
+    return store
+
+
+def index_age_seconds(store: Store) -> float | None:
+    """Seconds since the last completed sync, or ``None`` when unknown."""
+    raw = store.meta_get("last_index_at")
+    if not raw:
+        return None
+    try:
+        last = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - last).total_seconds())
+
+
 def stats(root: Path, settings: Settings) -> dict:
     """Report what the index holds without refreshing it."""
     root = resolve_root(root)
